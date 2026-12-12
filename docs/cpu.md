@@ -24,7 +24,7 @@ struct CpusConfig {
 ```
 
 ```
---cpus boot=<boot_vcpus>,max=<max_vcpus>,topology=<threads_per_core>:<cores_per_die>:<dies_per_package>:<packages>,kvm_hyperv=on|off,max_phys_bits=<maximum_number_of_physical_bits>,affinity=<list_of_vcpus_with_their_associated_cpuset>,features=<list_of_features_to_enable>,nested=on|off,core_scheduling=vm|vcpu|pid|off
+--cpus boot=<boot_vcpus>,max=<max_vcpus>,topology=<threads_per_core>:<cores_per_die>:<dies_per_package>:<packages>,kvm_hyperv=on|off,max_phys_bits=<maximum_number_of_physical_bits>,affinity=<list_of_vcpus_with_their_associated_cpuset>,features=<list_of_features_to_enable>,nested=on|off,core_scheduling=vm|vcpu|off
 ```
 
 ### `boot`
@@ -231,7 +231,7 @@ This option controls Linux core scheduling (`PR_SCHED_CORE`) for vCPU threads,
 which prevents untrusted tasks from sharing SMT siblings. This mitigates
 side-channel attacks (e.g. MDS, L1TF) between vCPU threads.
 
-Four modes are available:
+Three modes are available:
 
 - `vm` (default): All vCPU threads share a single core scheduling cookie.
   vCPUs may be co-scheduled on SMT siblings of the same core, providing
@@ -239,15 +239,10 @@ Four modes are available:
 - `vcpu`: Each vCPU thread gets its own unique cookie. No two vCPUs can
   share SMT siblings, providing the strongest isolation between vCPUs at
   the cost of performance.
-- `pid`: Every vCPU thread copies an existing nonzero cookie from the
-  process/thread selected by `--core-scheduling-pid=PID`. Selected VMM
-  processes can share a donor to join the same scheduling group.
 - `off`: No core scheduling is applied.
 
-The existing `vm` and `vcpu` modes silently have no effect when core
-scheduling is unavailable, including kernels older than 5.14 and hosts
-without available SMT/core scheduling. This fallback **does not apply to
-`pid`**.
+On kernels older than 5.14 (which lack `PR_SCHED_CORE` support), the
+option silently has no effect.
 
 _Example_
 
@@ -258,46 +253,3 @@ _Example_
 In this example, both vCPUs will share the same core scheduling cookie,
 allowing them to be co-scheduled on SMT siblings while preventing host
 threads from sharing those siblings.
-
-#### Sharing across selected VMM processes
-
-```text
-cloud-hypervisor --cpus boot=2,core_scheduling=pid --core-scheduling-pid=1234 ...
-```
-
-PID/TID is a positive decimal Linux identifier in the caller's PID namespace;
-it can identify a nonleader thread. Linux permission checks apply. The donor
-must already hold a nonzero core-scheduling cookie: Cloud Hypervisor neither
-creates nor manages the donor.
-
-PID mode fails closed. Missing/exited donors, an untagged (zero-cookie)
-donor, permission errors, and all cookie adoption/inspection failures prevent
-startup. This explicitly includes unsupported kernels (`EINVAL`) and
-unavailable core scheduling/SMT (`ENODEV`). No fallback cookie is created.
-The same checks apply when creating restored, rebooted, hotplugged, or
-re-added vCPU threads; a failed hotplug does not start the new threads.
-
-Keep the donor alive with its cookie unchanged whenever vCPU threads are
-created, including later hotplug/re-addition. Copying is not a subscription:
-donor changes or exit do not retroactively change cookies already copied by
-running threads.
-
-JSON selects this mode with `"core_scheduling": "Pid"`. The donor is a
-VMM runtime option, not serialized VM configuration or portable cookie state.
-The option is valid with API-only and restore launches, using either
-`--core-scheduling-pid=1234` or `--core-scheduling-pid 1234`. Supplying it
-does not select PID mode or change the behavior of another mode. Snapshot
-restore and migration destinations must supply their own local donor option;
-a PID-mode configuration without it is rejected.
-
-This enables Linux co-scheduling eligibility, not guaranteed simultaneous
-SMT placement or performance. It does not change CPU affinity or tag
-unrelated VMM worker threads.
-
-The `core_scheduling::` guest integration tests cover cookie sharing, CPU
-hotplug/re-addition, startup failures, and destination-local restore/migration
-options. They require the usual privileged integration-test workloads and
-setup; they are not executed by the default Cargo tests. The ordinary vCPU
-unit tests exercise strict failure policies and activation cancellation
-without requiring core scheduling. Kernel-backed unit tests report when
-positive adoption cannot be exercised on an unsupported host.

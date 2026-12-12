@@ -936,7 +936,7 @@ components:
 
     CoreSchedulingMode:
       type: string
-      enum: ["Vm", "Vcpu", "Pid", "Off"]
+      enum: ["Vm", "Vcpu", "Off"]
       default: "Vm"
 
     CpusConfig:

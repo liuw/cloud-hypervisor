@@ -232,7 +232,10 @@ impl Emulator {
             | PTM_CAP_STOP
             | PTM_CAP_SET_BUFFERSIZE;
 
-        (self.caps & caps) == caps
+        if (self.caps & caps) != caps {
+            return false;
+        }
+        true
     }
 
     ///

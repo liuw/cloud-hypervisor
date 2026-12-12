@@ -49,7 +49,6 @@ pub enum CoreScheduling {
     #[default]
     Vm, // All vCPUs have the same cookie so can share a core
     Vcpu, // Each vCPU has a unique cookie so can't share a core
-    Pid,  // Copy an existing host thread's cookie
     Off,
 }
 

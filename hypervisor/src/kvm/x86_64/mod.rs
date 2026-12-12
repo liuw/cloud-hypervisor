@@ -8,7 +8,6 @@
 //
 //
 
-pub use kvm_bindings::nested::KvmNestedStateBuffer;
 use log::error;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -24,6 +23,7 @@ pub use {
     kvm_bindings::kvm_msr_entry, kvm_bindings::kvm_regs, kvm_bindings::kvm_segment,
     kvm_bindings::kvm_sregs, kvm_bindings::kvm_vcpu_events as VcpuEvents,
     kvm_bindings::kvm_xcrs as ExtendedControlRegisters, kvm_bindings::kvm_xsave,
+    kvm_bindings::nested::KvmNestedStateBuffer,
 };
 
 use crate::arch::x86::{

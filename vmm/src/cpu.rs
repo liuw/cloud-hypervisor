@@ -81,14 +81,12 @@ use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, SnapshotData, Snapshottable, Transportable,
     snapshot_from_id,
 };
-use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::signal::{SIGRTMIN, register_signal_handler};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 #[cfg(target_arch = "x86_64")]
 use crate::acpi;
-use crate::config::{CoreSchedulingPid, MissingCoreSchedulingPid, validate_core_scheduling};
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::coredump::{
     COREDUMP_NAME_SIZE, CpuElf64Writable, CpuSegment, CpuState as DumpCpusState, DumpState,
@@ -128,31 +126,6 @@ pub const CPU_MANAGER_ACPI_SIZE: usize = 0xc;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Invalid core scheduling configuration")]
-    CoreSchedulingConfig(#[source] MissingCoreSchedulingPid),
-
-    #[error("Failed to initialize vCPU {vcpu_id}")]
-    Initialization {
-        vcpu_id: u32,
-        #[source]
-        source: Box<Error>,
-    },
-
-    #[error("Failed to complete initialization for vCPU {0}")]
-    InitializationAbandoned(u32),
-
-    #[error("Cancelled vCPU activation")]
-    ActivationCancelled,
-
-    #[error("Failed to set vCPU affinity")]
-    Affinity(#[source] io::Error),
-
-    #[error("Failed to register vCPU signal handler")]
-    SignalHandler(#[source] errno::Error),
-
-    #[error("Failed to configure PID core scheduling")]
-    PidCoreScheduling(#[source] PidCoreSchedulingError),
-
     #[error("Error creating vCPU")]
     VcpuCreate(#[source] anyhow::Error),
 
@@ -217,7 +190,7 @@ pub enum Error {
     ApplySeccompFilter(#[source] seccompiler::Error),
 
     #[error("Error starting vCPU after restore")]
-    StartRestoreVcpu(#[source] Box<Error>),
+    StartRestoreVcpu(#[source] anyhow::Error),
 
     #[cfg(feature = "tdx")]
     #[error("Error initializing TDX")]
@@ -264,78 +237,28 @@ pub enum Error {
 }
 pub type Result<T> = result::Result<T, Error>;
 
-/// Kept separate from `Error` (which includes a non-Sync panic payload) so
-/// migration can retain the original OS error as an owned anyhow source.
-#[derive(Debug, Error)]
-pub enum PidCoreSchedulingError {
-    #[error("Failed to adopt core scheduling cookie from PID/TID {donor}")]
-    Share {
-        donor: libc::pid_t,
-        #[source]
-        source: io::Error,
-    },
-    #[error("Failed to read adopted core scheduling cookie from PID/TID {donor}")]
-    Read {
-        donor: libc::pid_t,
-        #[source]
-        source: io::Error,
-    },
-    #[error("Core scheduling donor PID/TID {donor} has a zero cookie")]
-    Zero { donor: libc::pid_t },
-}
-
-impl Error {
-    pub(crate) fn into_migration_source(self) -> anyhow::Error {
-        match self {
-            Self::PidCoreScheduling(source) => anyhow::Error::new(source),
-            Self::Initialization { vcpu_id, source } => source
-                .into_migration_source()
-                .context(format!("Failed to initialize vCPU {vcpu_id}")),
-            Self::StartRestoreVcpu(source) => source
-                .into_migration_source()
-                .context("Error starting vCPU after restore"),
-            Self::CoreSchedulingConfig(source) => anyhow::Error::new(source),
-            other => anyhow!("{other:?}"),
-        }
-    }
-}
-
-mod startup;
-use startup::{Activation, Startup};
-
 const PR_SCHED_CORE: libc::c_int = 62;
-const PR_SCHED_CORE_GET: libc::c_ulong = 0;
-const PR_SCHED_CORE_CREATE: libc::c_ulong = 1;
-const PR_SCHED_CORE_SHARE_FROM: libc::c_ulong = 3;
-const PR_SCHED_CORE_SCOPE_THREAD: libc::c_ulong = 0;
+const PR_SCHED_CORE_GET: libc::c_int = 0;
+const PR_SCHED_CORE_CREATE: libc::c_int = 1;
+const PR_SCHED_CORE_SHARE_FROM: libc::c_int = 3;
+const PR_SCHED_CORE_SCOPE_THREAD: libc::c_int = 0;
 
 /// Create a new unique core scheduling cookie for the current thread.
 /// Silently succeeds on kernels that don't support PR_SCHED_CORE.
 fn core_scheduling_create() -> Result<()> {
-    legacy_create_result(core_scheduling_create_raw())
-}
-
-fn core_scheduling_create_raw() -> io::Result<()> {
     // SAFETY: prctl with PR_SCHED_CORE_CREATE on the current thread (pid=0).
     // All arguments are valid constants. We check the return value.
     let ret = unsafe {
         libc::prctl(
             PR_SCHED_CORE,
             PR_SCHED_CORE_CREATE,
-            0 as libc::c_ulong,
+            0,
             PR_SCHED_CORE_SCOPE_THREAD,
-            0 as libc::c_ulong,
+            0,
         )
     };
     if ret == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn legacy_create_result(result: io::Result<()>) -> Result<()> {
-    if let Err(err) = result {
+        let err = io::Error::last_os_error();
         // EINVAL: kernel < 5.14 where PR_SCHED_CORE is unknown.
         // ENODEV: CONFIG_SCHED_CORE is enabled but SMT is not present/enabled,
         //         so core scheduling is not applicable.
@@ -355,36 +278,23 @@ fn legacy_create_result(result: io::Result<()>) -> Result<()> {
 /// to the current thread, placing both in the same scheduling group.
 /// Silently succeeds on kernels that don't support PR_SCHED_CORE.
 fn core_scheduling_share_from(tid: i32) -> Result<()> {
-    legacy_share_result(core_scheduling_share_from_raw(tid))
-}
-
-fn legacy_share_result(result: io::Result<()>) -> Result<()> {
-    match result {
-        Err(err) if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENODEV)) => {
-            Err(Error::CoreScheduling(err))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn core_scheduling_share_from_raw(tid: libc::pid_t) -> io::Result<()> {
-    let tid =
-        libc::c_ulong::try_from(tid).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: SHARE_FROM copies from the supplied positive PID/TID into only
-    // the calling thread. Constants specify thread scope and no output buffer.
-    // Variadic numeric arguments have unsigned-long width. The syscall
-    // validates donor existence/permissions; we check its result.
+    // SAFETY: prctl with PR_SCHED_CORE_SHARE_FROM targeting tid.
+    // All arguments are valid. We check the return value.
     let ret = unsafe {
         libc::prctl(
             PR_SCHED_CORE,
             PR_SCHED_CORE_SHARE_FROM,
             tid,
             PR_SCHED_CORE_SCOPE_THREAD,
-            0 as libc::c_ulong,
+            0,
         )
     };
     if ret == -1 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINVAL) | Some(libc::ENODEV) => {}
+            _ => return Err(Error::CoreScheduling(err)),
+        }
     }
     Ok(())
 }
@@ -392,135 +302,22 @@ fn core_scheduling_share_from_raw(tid: libc::pid_t) -> io::Result<()> {
 /// Read the core scheduling cookie of the current thread.
 /// Returns 0 if no cookie is set or the kernel doesn't support PR_SCHED_CORE.
 fn core_scheduling_cookie() -> u64 {
-    core_scheduling_cookie_raw().unwrap_or(0)
-}
-
-fn core_scheduling_cookie_raw() -> io::Result<u64> {
     let mut cookie: u64 = 0;
     // SAFETY: PR_SCHED_CORE_GET with pid=0 reads the current thread's cookie
-    // into valid mutable u64 storage, with thread scope. The result is checked.
+    // into the provided pointer. We pass a valid mutable reference.
     let ret = unsafe {
         libc::prctl(
             PR_SCHED_CORE,
             PR_SCHED_CORE_GET,
-            0 as libc::c_ulong,
+            0,
             PR_SCHED_CORE_SCOPE_THREAD,
             &raw mut cookie,
         )
     };
     if ret == -1 {
-        return Err(io::Error::last_os_error());
+        return 0;
     }
-    Ok(cookie)
-}
-
-fn adopt_core_scheduling_cookie_with(
-    donor: CoreSchedulingPid,
-    share: impl FnOnce(libc::pid_t) -> io::Result<()>,
-    read: impl FnOnce() -> io::Result<u64>,
-) -> result::Result<u64, PidCoreSchedulingError> {
-    let donor = donor.get();
-    share(donor).map_err(|source| PidCoreSchedulingError::Share { donor, source })?;
-    let cookie = read().map_err(|source| PidCoreSchedulingError::Read { donor, source })?;
-    if cookie == 0 {
-        return Err(PidCoreSchedulingError::Zero { donor });
-    }
-    Ok(cookie)
-}
-
-fn adopt_core_scheduling_cookie(
-    donor: CoreSchedulingPid,
-) -> result::Result<u64, PidCoreSchedulingError> {
-    adopt_core_scheduling_cookie_with(
-        donor,
-        core_scheduling_share_from_raw,
-        core_scheduling_cookie_raw,
-    )
-}
-
-fn configure_core_scheduling(
-    mode: CoreScheduling,
-    donor: Option<CoreSchedulingPid>,
-    leader: &AtomicI32,
-    startup: &Startup,
-) -> Result<()> {
-    match mode {
-        CoreScheduling::Pid => {
-            let donor = donor.ok_or(Error::CoreSchedulingConfig(MissingCoreSchedulingPid))?;
-            adopt_core_scheduling_cookie(donor).map_err(Error::PidCoreScheduling)?;
-        }
-        CoreScheduling::Vcpu => core_scheduling_create()?,
-        CoreScheduling::Vm => {
-            if leader
-                .compare_exchange(
-                    CoreSchedulingLeader::Initial as i32,
-                    CoreSchedulingLeader::Elected as i32,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                if let Err(e) = core_scheduling_create() {
-                    leader.store(CoreSchedulingLeader::Error as i32, Ordering::Release);
-                    return Err(e);
-                }
-                // SAFETY: gettid has no preconditions and returns this thread's TID.
-                leader.store(unsafe { libc::gettid() }, Ordering::Release);
-            } else {
-                let tid = loop {
-                    if startup.cancelled() {
-                        return Err(Error::ActivationCancelled);
-                    }
-                    let value = leader.load(Ordering::Acquire);
-                    match CoreSchedulingLeader::try_from(value) {
-                        // The initializer that failed owns the original error.
-                        // Wait for its guard to publish cancellation rather
-                        // than racing it with a secondary follower error.
-                        Ok(_) => hint::spin_loop(),
-                        Err(()) => break value,
-                    }
-                };
-                core_scheduling_share_from(tid)?;
-            }
-        }
-        CoreScheduling::Off => {}
-    }
-    Ok(())
-}
-
-fn initialize_vcpu_thread(
-    vcpu_id: u32,
-    cpuset: Option<&libc::cpu_set_t>,
-    mode: CoreScheduling,
-    donor: Option<CoreSchedulingPid>,
-    leader: &AtomicI32,
-    startup: &Startup,
-    filter: &BpfProgram,
-) -> Result<()> {
-    if let Some(cpuset) = cpuset {
-        // SAFETY: cpuset points to an initialized cpu_set_t for this call.
-        // PID zero changes only the calling thread; the result is checked.
-        if unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), cpuset) } != 0 {
-            return Err(Error::Affinity(io::Error::last_os_error()));
-        }
-    }
-
-    // The inherited VMM filter permits prctl. Do this before installing the
-    // more restrictive vCPU filter; no additional sandbox permission is needed.
-    configure_core_scheduling(mode, donor, leader, startup)?;
-    if mode != CoreScheduling::Off {
-        info!(
-            "vCPU {vcpu_id}: core scheduling cookie = {:#x}",
-            core_scheduling_cookie()
-        );
-    }
-
-    if !filter.is_empty() {
-        apply_filter(filter).map_err(Error::ApplySeccompFilter)?;
-    }
-    extern "C" fn handle_signal(_: i32, _: *mut siginfo_t, _: *mut c_void) {}
-    register_signal_handler(SIGRTMIN(), handle_signal).map_err(Error::SignalHandler)?;
-    Ok(())
+    cookie
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -904,7 +701,6 @@ impl Snapshottable for Vcpu {
 
 pub struct CpuManager {
     config: CpusConfig,
-    core_scheduling_pid: Option<CoreSchedulingPid>,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     interrupt_controller: Option<Arc<Mutex<dyn InterruptController>>>,
     #[cfg(target_arch = "x86_64")]
@@ -1058,7 +854,6 @@ impl CpuManager {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         config: &CpusConfig,
-        core_scheduling_pid: Option<CoreSchedulingPid>,
         vm: Arc<dyn hypervisor::Vm>,
         exit_evt: EventFd,
         guest_exit_evt: EventFd,
@@ -1072,8 +867,6 @@ impl CpuManager {
         #[cfg(feature = "sev_snp")] sev_snp_enabled: bool,
         #[cfg(feature = "igvm")] igvm_enabled: bool,
     ) -> Result<Arc<Mutex<CpuManager>>> {
-        validate_core_scheduling(config.core_scheduling, core_scheduling_pid)
-            .map_err(Error::CoreSchedulingConfig)?;
         if config.max_vcpus > hypervisor.get_max_vcpus() {
             return Err(Error::MaximumVcpusExceeded(
                 config.max_vcpus,
@@ -1150,7 +943,6 @@ impl CpuManager {
 
         Ok(Arc::new(Mutex::new(CpuManager {
             config: config.clone(),
-            core_scheduling_pid,
             interrupt_controller: None,
             #[cfg(target_arch = "x86_64")]
             cpuid,
@@ -1396,9 +1188,10 @@ impl CpuManager {
         &mut self,
         vcpu: Arc<Mutex<Vcpu>>,
         vcpu_id: u32,
-        startup: Arc<Startup>,
+        vcpu_thread_barrier: Arc<Barrier>,
         vcpu_seccomp_filter: Arc<BpfProgram>,
-    ) -> Result<thread::JoinHandle<()>> {
+        inserting: bool,
+    ) -> Result<()> {
         let reset_evt = self.reset_evt.try_clone().map_err(Error::EventFdClone)?;
         let exit_evt = self.exit_evt.try_clone().map_err(Error::EventFdClone)?;
         let guest_exit_evt = self
@@ -1415,14 +1208,13 @@ impl CpuManager {
         let vcpus_pause_signalled = Arc::clone(&self.vcpus_pause_signalled);
         let vcpus_kick_signalled = Arc::clone(&self.vcpus_kick_signalled);
 
-        let vcpu_states = self.vcpu_states.lock().unwrap();
+        let mut vcpu_states = self.vcpu_states.lock().unwrap();
 
         let vcpu_kill = Arc::clone(&vcpu_states[usize::try_from(vcpu_id).unwrap()].kill);
         let vcpu_run_interrupted =
             Arc::clone(&vcpu_states[usize::try_from(vcpu_id).unwrap()].vcpu_run_interrupted);
         let panic_vcpu_run_interrupted = Arc::clone(&vcpu_run_interrupted);
         let vcpu_paused = Arc::clone(&vcpu_states[usize::try_from(vcpu_id).unwrap()].paused);
-        drop(vcpu_states);
 
         // Prepare the CPU set the current vCPU is expected to run onto.
         let cpuset = self.affinity.get(&vcpu_id).map(|host_cpus| {
@@ -1438,7 +1230,6 @@ impl CpuManager {
         });
 
         let core_scheduling = self.config.core_scheduling;
-        let core_scheduling_pid = self.core_scheduling_pid;
         let core_scheduling_group_leader = Arc::clone(&self.core_scheduling_group_leader);
 
         #[cfg(target_arch = "x86_64")]
@@ -1446,172 +1237,265 @@ impl CpuManager {
 
         debug!("Starting vCPU: cpu_id = {vcpu_id}");
 
-        thread::Builder::new()
-            .name(format!("vcpu{vcpu_id}"))
-            .spawn(move || {
-                if !startup.initialize(vcpu_id, || {
-                    initialize_vcpu_thread(
-                        vcpu_id,
-                        cpuset.as_ref(),
-                        core_scheduling,
-                        core_scheduling_pid,
-                        &core_scheduling_group_leader,
-                        &startup,
-                        &vcpu_seccomp_filter,
-                    )
-                }) {
-                    return;
-                }
+        let handle = Some(
+            thread::Builder::new()
+                .name(format!("vcpu{vcpu_id}"))
+                .spawn(move || {
+                    // Schedule the thread to run on the expected CPU set
+                    if let Some(cpuset) = cpuset.as_ref() {
+                        let cpuset: *const libc::cpu_set_t = cpuset;
+                        // SAFETY: FFI call with correct arguments
+                        let ret = unsafe {
+                            libc::sched_setaffinity(
+                                0,
+                                size_of::<libc::cpu_set_t>(),
+                                cpuset,
+                            )
+                        };
 
-                panic::catch_unwind(move || {
-                    loop {
-                        // If we are being told to pause, we park the thread
-                        // until the pause boolean is toggled.
-                        // The resume operation is responsible for toggling
-                        // the boolean and unpark the thread.
-                        // We enter a loop because park() could spuriously
-                        // return. We will then park() again unless the
-                        // pause boolean has been toggled.
-
-                        // Need to use Ordering::SeqCst as we have multiple
-                        // loads and stores to different atomics and we need
-                        // to see them in a consistent order in all threads
-
-                        if vcpus_pause_signalled.load(Ordering::SeqCst) {
-                            // As a pause can be caused by PIO & MMIO exits then we need to ensure they are
-                            // completed by returning to KVM_RUN. From the kernel docs:
-                            //
-                            // For KVM_EXIT_IO, KVM_EXIT_MMIO, KVM_EXIT_OSI, KVM_EXIT_PAPR, KVM_EXIT_XEN,
-                            // KVM_EXIT_EPR, KVM_EXIT_X86_RDMSR and KVM_EXIT_X86_WRMSR the corresponding
-                            // operations are complete (and guest state is consistent) only after userspace
-                            // has re-entered the kernel with KVM_RUN.  The kernel side will first finish
-                            // incomplete operations and then check for pending signals.
-                            // The pending state of the operation is not preserved in state which is
-                            // visible to userspace, thus userspace should ensure that the operation is
-                            // completed before performing a live migration.  Userspace can re-enter the
-                            // guest with an unmasked signal pending or with the immediate_exit field set
-                            // to complete pending operations without allowing any further instructions
-                            // to be executed.
-
-                            #[cfg(feature = "kvm")]
-                            if matches!(hypervisor_type, HypervisorType::Kvm) {
-                                vcpu.lock().unwrap().vcpu.set_immediate_exit(true);
-                                if !matches!(vcpu.lock().unwrap().run(), Ok(VmExit::Ignore)) {
-                                    error!("Unexpected VM exit on \"immediate_exit\" run");
-                                    break;
-                                }
-                                vcpu.lock().unwrap().vcpu.set_immediate_exit(false);
-                            }
-
-                            vcpu_run_interrupted.store(true, Ordering::SeqCst);
-
-                            vcpu_paused.store(true, Ordering::SeqCst);
-                            while vcpus_pause_signalled.load(Ordering::SeqCst) {
-                                thread::park();
-                            }
-                            vcpu_paused.store(false, Ordering::SeqCst);
-                            vcpu_run_interrupted.store(false, Ordering::SeqCst);
+                        if ret != 0 {
+                            error!(
+                                "Failed scheduling the vCPU {} on the expected CPU set: {}",
+                                vcpu_id,
+                                io::Error::last_os_error()
+                            );
+                            return;
                         }
+                    }
 
-                        if vcpus_kick_signalled.load(Ordering::SeqCst) {
-                            vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                            #[cfg(target_arch = "x86_64")]
-                            match vcpu.lock().as_ref().unwrap().vcpu.nmi() {
-                                Ok(()) => {}
-                                Err(e) => {
-                                    error!("Error when inject nmi {e}");
-                                    break;
-                                }
+                    // Set up core scheduling before seccomp locks down prctl.
+                    match core_scheduling {
+                        CoreScheduling::Vcpu => {
+                            // Each vCPU gets its own unique cookie
+                            if let Err(e) = core_scheduling_create() {
+                                error!(
+                                    "Failed to enable core scheduling for vCPU {vcpu_id}: {e:?}"
+                                );
+                                return;
                             }
                         }
+                        CoreScheduling::Vm => {
+                            // First vCPU creates a cookie; all others share from it.
+                            // SAFETY: gettid() is always safe to call.
+                            let my_tid = unsafe { libc::gettid() };
+                            if core_scheduling_group_leader
+                                .compare_exchange(CoreSchedulingLeader::Initial as i32, CoreSchedulingLeader::Elected as i32, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                // We are the group leader — create the cookie
+                                if let Err(e) = core_scheduling_create() {
+                                    error!(
+                                        "Failed to create core scheduling cookie: {e:?}"
+                                    );
+                                    // This will force the loop in the other threads to break out
+                                    core_scheduling_group_leader.store(CoreSchedulingLeader::Error as i32, Ordering::Release);
+                                    return;
+                                }
+                                // Signal that the cookie is ready by storing real TID
+                                core_scheduling_group_leader
+                                    .store(my_tid, Ordering::Release);
+                            } else {
+                                // Wait for the leader to finish creating the cookie
+                                let leader_tid = loop {
+                                    let v = core_scheduling_group_leader.load(Ordering::Acquire);
+                                    match CoreSchedulingLeader::try_from(v) {
+                                        Ok(CoreSchedulingLeader::Error) => return,
+                                        Ok(CoreSchedulingLeader::Initial |
+                                             CoreSchedulingLeader::Elected) => hint::spin_loop(),
+                                        Err(()) => break v,
+                                    }
+                                };
+                                if let Err(e) = core_scheduling_share_from(leader_tid) {
+                                    error!(
+                                        "Failed to share core scheduling cookie \
+                                         to vCPU {vcpu_id}: {e:?}"
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        CoreScheduling::Off => {}
+                    }
 
-                        // We've been told to terminate
-                        if vcpus_kill_signalled.load(Ordering::SeqCst)
-                            || vcpu_kill.load(Ordering::SeqCst)
+                    if core_scheduling != CoreScheduling::Off {
+                        info!(
+                            "vCPU {vcpu_id}: core scheduling cookie = {:#x}",
+                            core_scheduling_cookie()
+                        );
+                    }
+
+                    // Apply seccomp filter for vcpu thread.
+                    if !vcpu_seccomp_filter.is_empty() &&  let Err(e) =
+                            apply_filter(&vcpu_seccomp_filter).map_err(Error::ApplySeccompFilter)
                         {
-                            vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                            break;
+                            error!("Error applying seccomp filter: {e:?}");
+                            return;
                         }
 
-                        let mut vcpu = vcpu.lock().unwrap();
-                        // vcpu.run() returns false on a triple-fault so trigger a reset
-                        match vcpu.run() {
-                            Ok(run) => match run {
-                                #[cfg(feature = "kvm")]
-                                VmExit::Debug => {
-                                    info!("VmExit::Debug");
-                                    #[cfg(feature = "guest_debug")]
-                                    {
-                                        vcpus_pause_signalled.store(true, Ordering::SeqCst);
-                                        let raw_tid = get_raw_tid(vcpu_id as usize);
-                                        vm_debug_evt.write(raw_tid as u64).unwrap();
-                                    }
-                                }
-                                #[cfg(target_arch = "x86_64")]
-                                VmExit::IoapicEoi(vector) => {
-                                    if let Some(interrupt_controller) = &interrupt_controller_clone {
-                                        interrupt_controller
-                                            .lock()
-                                            .unwrap()
-                                            .end_of_interrupt(vector);
-                                    }
-                                }
-                                VmExit::Ignore => {}
-                                VmExit::Hyperv => {}
-                                VmExit::Reset => {
-                                    info!("VmExit::Reset");
-                                    vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                                    reset_evt.write(1).unwrap();
-                                    break;
-                                }
-                                VmExit::Shutdown => {
-                                    info!("VmExit::Shutdown");
-                                    vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                                    guest_exit_evt.write(1).unwrap();
-                                    break;
-                                }
-                                #[cfg(feature = "tdx")]
-                                VmExit::Tdx => {
-                                    match vcpu.vcpu.get_tdx_exit_details() {
-                                        Ok(details) => match details {
-                                            TdxExitDetails::GetQuote => {
-                                                warn!("TDG_VP_VMCALL_GET_QUOTE not supported");
-                                            }
-                                            TdxExitDetails::SetupEventNotifyInterrupt => {
-                                                warn!("TDG_VP_VMCALL_SETUP_EVENT_NOTIFY_INTERRUPT not supported");
-                                            }
-                                        },
-                                        Err(e) => error!("Unexpected TDX VMCALL: {e}"),
-                                    }
-                                    vcpu.vcpu.set_tdx_status(TdxExitStatus::InvalidOperand);
-                                }
-                            },
+                    extern "C" fn handle_signal(_: i32, _: *mut siginfo_t, _: *mut c_void) {}
+                    // This uses an async signal safe handler to kill the vcpu handles.
+                    register_signal_handler(SIGRTMIN(), handle_signal)
+                        .expect("Failed to register vcpu signal handler");
+                    // Block until all CPUs are ready.
+                    vcpu_thread_barrier.wait();
 
-                            Err(e) => {
-                                error!("VCPU generated error: {:?}", Error::VcpuRun(e.into()));
+                    panic::catch_unwind(move || {
+                        loop {
+                            // If we are being told to pause, we park the thread
+                            // until the pause boolean is toggled.
+                            // The resume operation is responsible for toggling
+                            // the boolean and unpark the thread.
+                            // We enter a loop because park() could spuriously
+                            // return. We will then park() again unless the
+                            // pause boolean has been toggled.
+
+                            // Need to use Ordering::SeqCst as we have multiple
+                            // loads and stores to different atomics and we need
+                            // to see them in a consistent order in all threads
+
+                            if vcpus_pause_signalled.load(Ordering::SeqCst) {
+                                // As a pause can be caused by PIO & MMIO exits then we need to ensure they are
+                                // completed by returning to KVM_RUN. From the kernel docs:
+                                //
+                                // For KVM_EXIT_IO, KVM_EXIT_MMIO, KVM_EXIT_OSI, KVM_EXIT_PAPR, KVM_EXIT_XEN,
+                                // KVM_EXIT_EPR, KVM_EXIT_X86_RDMSR and KVM_EXIT_X86_WRMSR the corresponding
+                                // operations are complete (and guest state is consistent) only after userspace
+                                // has re-entered the kernel with KVM_RUN.  The kernel side will first finish
+                                // incomplete operations and then check for pending signals.
+                                // The pending state of the operation is not preserved in state which is
+                                // visible to userspace, thus userspace should ensure that the operation is
+                                // completed before performing a live migration.  Userspace can re-enter the
+                                // guest with an unmasked signal pending or with the immediate_exit field set
+                                // to complete pending operations without allowing any further instructions
+                                // to be executed.
+
+                                #[cfg(feature = "kvm")]
+                                if matches!(hypervisor_type, HypervisorType::Kvm) {
+                                    vcpu.lock().unwrap().vcpu.set_immediate_exit(true);
+                                    if !matches!(vcpu.lock().unwrap().run(), Ok(VmExit::Ignore)) {
+                                        error!("Unexpected VM exit on \"immediate_exit\" run");
+                                        break;
+                                    }
+                                    vcpu.lock().unwrap().vcpu.set_immediate_exit(false);
+                                }
+
                                 vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                                exit_evt.write(1).unwrap();
+
+                                vcpu_paused.store(true, Ordering::SeqCst);
+                                while vcpus_pause_signalled.load(Ordering::SeqCst) {
+                                    thread::park();
+                                }
+                                vcpu_paused.store(false, Ordering::SeqCst);
+                                vcpu_run_interrupted.store(false, Ordering::SeqCst);
+                            }
+
+                            if vcpus_kick_signalled.load(Ordering::SeqCst) {
+                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                #[cfg(target_arch = "x86_64")]
+                                match vcpu.lock().as_ref().unwrap().vcpu.nmi() {
+                                    Ok(()) => {},
+                                    Err(e) => {
+                                        error!("Error when inject nmi {e}");
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // We've been told to terminate
+                            if vcpus_kill_signalled.load(Ordering::SeqCst)
+                                || vcpu_kill.load(Ordering::SeqCst)
+                            {
+                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                break;
+                            }
+
+                            let mut vcpu = vcpu.lock().unwrap();
+                            // vcpu.run() returns false on a triple-fault so trigger a reset
+                            match vcpu.run() {
+                                Ok(run) => match run {
+                                    #[cfg(feature = "kvm")]
+                                    VmExit::Debug => {
+                                        info!("VmExit::Debug");
+                                        #[cfg(feature = "guest_debug")]
+                                        {
+                                            vcpus_pause_signalled.store(true, Ordering::SeqCst);
+                                            let raw_tid = get_raw_tid(vcpu_id as usize);
+                                            vm_debug_evt.write(raw_tid as u64).unwrap();
+                                        }
+                                    }
+                                    #[cfg(target_arch = "x86_64")]
+                                    VmExit::IoapicEoi(vector) => {
+                                        if let Some(interrupt_controller) =
+                                            &interrupt_controller_clone
+                                        {
+                                            interrupt_controller
+                                                .lock()
+                                                .unwrap()
+                                                .end_of_interrupt(vector);
+                                        }
+                                    }
+                                    VmExit::Ignore => {}
+                                    VmExit::Hyperv => {}
+                                    VmExit::Reset => {
+                                        info!("VmExit::Reset");
+                                        vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                        reset_evt.write(1).unwrap();
+                                        break;
+                                    }
+                                    VmExit::Shutdown => {
+                                        info!("VmExit::Shutdown");
+                                        vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                        guest_exit_evt.write(1).unwrap();
+                                        break;
+                                    }
+                                    #[cfg(feature = "tdx")]
+                                    VmExit::Tdx => {
+                                            match vcpu.vcpu.get_tdx_exit_details() {
+                                                Ok(details) => match details {
+                                                    TdxExitDetails::GetQuote => warn!("TDG_VP_VMCALL_GET_QUOTE not supported"),
+                                                    TdxExitDetails::SetupEventNotifyInterrupt => {
+                                                        warn!("TDG_VP_VMCALL_SETUP_EVENT_NOTIFY_INTERRUPT not supported");
+                                                    }
+                                                },
+                                                Err(e) => error!("Unexpected TDX VMCALL: {e}"),
+                                            }
+                                            vcpu.vcpu.set_tdx_status(TdxExitStatus::InvalidOperand);
+                                    }
+                                },
+
+                                Err(e) => {
+                                    error!("VCPU generated error: {:?}", Error::VcpuRun(e.into()));
+                                    vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                                    exit_evt.write(1).unwrap();
+                                    break;
+                                }
+                            }
+
+                            // We've been told to terminate
+                            if vcpus_kill_signalled.load(Ordering::SeqCst)
+                                || vcpu_kill.load(Ordering::SeqCst)
+                            {
+                                vcpu_run_interrupted.store(true, Ordering::SeqCst);
                                 break;
                             }
                         }
+                    })
+                    .or_else(|_| {
+                        panic_vcpu_run_interrupted.store(true, Ordering::SeqCst);
+                        error!("vCPU thread panicked");
+                        panic_exit_evt.write(1)
+                    })
+                    .ok();
+                })
+                .map_err(Error::VcpuSpawn)?,
+        );
 
-                        // We've been told to terminate
-                        if vcpus_kill_signalled.load(Ordering::SeqCst)
-                            || vcpu_kill.load(Ordering::SeqCst)
-                        {
-                            vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    }
-                })
-                .or_else(|_| {
-                    panic_vcpu_run_interrupted.store(true, Ordering::SeqCst);
-                    error!("vCPU thread panicked");
-                    panic_exit_evt.write(1)
-                })
-                .ok();
-            })
-            .map_err(Error::VcpuSpawn)
+        // On hot plug calls into this function entry_point is None. It is for
+        // those hotplug CPU additions that we need to set the inserting flag.
+        vcpu_states[usize::try_from(vcpu_id).unwrap()].handle = handle;
+        vcpu_states[usize::try_from(vcpu_id).unwrap()].inserting = inserting;
+
+        Ok(())
     }
 
     /// Start up as many vCPUs threads as needed to reach `desired_vcpus`
@@ -1626,19 +1510,11 @@ impl CpuManager {
         }
 
         let present_vcpus = self.present_vcpus();
-        if present_vcpus >= desired_vcpus {
-            return Ok(());
-        }
-
-        let expected = (desired_vcpus - present_vcpus) as usize;
-        let mut activation = Activation::new(
-            expected,
-            Arc::clone(&self.core_scheduling_group_leader),
-            Arc::clone(&self.vcpus_pause_signalled),
-        );
+        let vcpu_thread_barrier =
+            Arc::new(Barrier::new((desired_vcpus - present_vcpus + 1) as usize));
 
         if let Some(paused) = paused {
-            activation.set_paused(paused);
+            self.vcpus_pause_signalled.store(paused, Ordering::SeqCst);
         }
 
         info!(
@@ -1649,26 +1525,31 @@ impl CpuManager {
             self.vcpus_pause_signalled.load(Ordering::SeqCst)
         );
 
-        let vcpu_seccomp_filter = Arc::new(
-            get_seccomp_filter(
-                &self.seccomp_action,
-                Thread::Vcpu,
-                Some(self.hypervisor.hypervisor_type()),
-            )
-            .map_err(Error::CreateSeccompFilter)?,
-        );
+        if present_vcpus < desired_vcpus {
+            let vcpu_seccomp_filter = Arc::new(
+                get_seccomp_filter(
+                    &self.seccomp_action,
+                    Thread::Vcpu,
+                    Some(self.hypervisor.hypervisor_type()),
+                )
+                .map_err(Error::CreateSeccompFilter)?,
+            );
 
-        // This reuses any inactive vCPUs as well as any that were newly created.
-        for vcpu_id in present_vcpus..desired_vcpus {
-            let vcpu = Arc::clone(&self.vcpus[vcpu_id as usize]);
-            let startup = Arc::clone(&activation.startup);
-            activation.spawn(vcpu_id, || {
-                self.start_vcpu(vcpu, vcpu_id, startup, Arc::clone(&vcpu_seccomp_filter))
-            })?;
+            // This reuses any inactive vCPUs as well as any that were newly created
+            for vcpu_id in present_vcpus..desired_vcpus {
+                let vcpu = Arc::clone(&self.vcpus[vcpu_id as usize]);
+                self.start_vcpu(
+                    vcpu,
+                    vcpu_id,
+                    Arc::clone(&vcpu_thread_barrier),
+                    Arc::clone(&vcpu_seccomp_filter),
+                    inserting,
+                )?;
+            }
         }
 
-        activation.startup.wait_ready(expected)?;
-        activation.commit(&self.vcpu_states, inserting);
+        // Unblock all CPU threads.
+        vcpu_thread_barrier.wait();
         Ok(())
     }
 
@@ -1729,7 +1610,9 @@ impl CpuManager {
 
     pub fn start_restored_vcpus(&mut self) -> Result<()> {
         self.activate_vcpus(self.vcpus.len() as u32, false, Some(true))
-            .map_err(|e| Error::StartRestoreVcpu(Box::new(e)))?;
+            .map_err(|e| {
+                Error::StartRestoreVcpu(anyhow!("Failed to start restored vCPUs: {e:#?}"))
+            })?;
 
         Ok(())
     }
@@ -3856,6 +3739,3 @@ mod tests {
         vcpu.set_mp_state(state).unwrap();
     }
 }
-
-#[cfg(test)]
-mod core_scheduling_tests;
