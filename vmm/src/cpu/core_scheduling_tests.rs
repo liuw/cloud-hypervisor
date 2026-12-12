@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use super::*;
+use crate::vm::Error as VmError;
 
 fn donor() -> CoreSchedulingPid {
     CoreSchedulingPid::new(123).unwrap()
@@ -108,7 +109,7 @@ fn restore_and_migration_retain_scheduling_error_sources() {
         }));
         assert!(error.source().is_some());
         assert_eq!(errno(&error), Some(code));
-        let migrated = crate::vm::Error::CpuManager(error)
+        let migrated = VmError::CpuManager(error)
             .into_migration_source()
             .context("Failed restoring the VM");
         assert_eq!(errno(migrated.as_ref()), Some(code));
