@@ -29,7 +29,7 @@ use thiserror::Error;
 use vmm::api::dbus::{DBusApiOptions, dbus_api_graceful_shutdown};
 use vmm::api::http::http_api_graceful_shutdown;
 use vmm::api::{self, ApiAction};
-use vmm::config::{self, RestoreConfig, VmParams};
+use vmm::config::{self, CoreSchedulingPid, RestoreConfig, VmParams};
 use vmm::landlock::{Landlock, LandlockError};
 use vmm::vm::Vm;
 use vmm::vm_config;
@@ -259,6 +259,22 @@ fn get_cli_options_sorted(
             .help(ConsoleConfig::SYNTAX)
             .default_value("tty")
             .group("vm-config"),
+        Arg::new("core-scheduling-pid")
+            .long("core-scheduling-pid")
+            .value_name("PID")
+            .help("Existing nonzero-cookie donor PID/TID for core_scheduling=pid (fails closed)")
+            .long_help(
+                "Existing nonzero-cookie donor PID/TID for core_scheduling=pid. \
+                 Interpreted in the caller's PID namespace, with Linux permission checks. \
+                 Keep the donor alive with an unchanged cookie during vCPU creation and hotplug. \
+                 PID mode fails closed, including unsupported kernels and unavailable SMT/core \
+                 scheduling. This runtime-only option is also valid for API-only and restore \
+                 launches; restore/migration destinations need their own local donor. \
+                 It does not select PID mode automatically.",
+            )
+            .num_args(1)
+            .value_parser(clap::value_parser!(CoreSchedulingPid))
+            .group("vmm-config"),
         Arg::new("cpus")
             .long("cpus")
             .help(
@@ -267,7 +283,7 @@ fn get_cli_options_sorted(
                     kvm_hyperv=on|off,max_phys_bits=<maximum_number_of_physical_bits>,\
                     affinity=<list_of_vcpus_with_their_associated_cpuset>,\
                     features=<list_of_features_to_enable>,\
-                    nested=on|off,core_scheduling=vm|vcpu|off",
+                    nested=on|off,core_scheduling=vm|vcpu|pid|off (default: vm)",
             )
             .default_value(default_vcpus)
             .group("vm-config"),
@@ -799,6 +815,9 @@ fn start_vmm(
         hypervisor,
         no_shutdown,
         landlock_enable,
+        cmd_arguments
+            .get_one::<CoreSchedulingPid>("core-scheduling-pid")
+            .copied(),
     )
     .map_err(Error::StartVmmThread)?;
 
@@ -1072,6 +1091,91 @@ mod tests {
         let vm_params = VmParams::from_arg_matches(&cmd_arguments);
 
         VmConfig::parse(vm_params).unwrap()
+    }
+
+    #[test]
+    fn core_scheduling_runtime_option() {
+        use vmm::config::{CoreSchedulingPid, validate_core_scheduling};
+
+        for args in [
+            vec!["cloud-hypervisor", "--core-scheduling-pid=1"],
+            vec!["cloud-hypervisor", "--core-scheduling-pid", "2147483647"],
+            vec![
+                "cloud-hypervisor",
+                "--api-socket",
+                "/tmp/ch.sock",
+                "--core-scheduling-pid=123",
+            ],
+            vec![
+                "cloud-hypervisor",
+                "--restore",
+                "source_url=file:///tmp/snapshot",
+                "--core-scheduling-pid",
+                "123",
+            ],
+        ] {
+            let (cpus, memory, rng) = prepare_default_values();
+            let matches = create_app(cpus, memory, rng)
+                .try_get_matches_from(args)
+                .unwrap();
+            assert!(
+                matches
+                    .get_one::<CoreSchedulingPid>("core-scheduling-pid")
+                    .is_some()
+            );
+            let cpus = CpusConfig::parse(matches.get_one::<String>("cpus").unwrap()).unwrap();
+            assert_eq!(cpus.core_scheduling, CoreScheduling::Vm);
+        }
+        for value in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "abc",
+            "1.5",
+            "2147483648",
+            "4294967296",
+        ] {
+            let (cpus, memory, rng) = prepare_default_values();
+            create_app(cpus, memory, rng)
+                .try_get_matches_from([
+                    "cloud-hypervisor",
+                    &format!("--core-scheduling-pid={value}"),
+                ])
+                .expect_err("Invalid donor accepted");
+        }
+        let (cpus, memory, rng) = prepare_default_values();
+        create_app(cpus, memory, rng)
+            .try_get_matches_from(["cloud-hypervisor", "--core-scheduling-pid"])
+            .unwrap_err();
+        let config = get_vm_config_from_vec(&[
+            "cloud-hypervisor",
+            "--kernel",
+            "/tmp/kernel",
+            "--cpus",
+            "boot=2,core_scheduling=pid",
+        ]);
+        validate_core_scheduling(config.cpus.core_scheduling, None).unwrap_err();
+
+        for (text, mode) in [
+            ("vm", CoreScheduling::Vm),
+            ("vcpu", CoreScheduling::Vcpu),
+            ("off", CoreScheduling::Off),
+            ("pid", CoreScheduling::Pid),
+        ] {
+            let cpus = format!("boot=2,core_scheduling={text}");
+            let config = get_vm_config_from_vec(&[
+                "cloud-hypervisor",
+                "--kernel",
+                "/tmp/kernel",
+                "--cpus",
+                &cpus,
+                "--core-scheduling-pid=123",
+            ]);
+            assert_eq!(config.cpus.core_scheduling, mode);
+        }
     }
 
     fn compare_vm_config_cli_vs_json(

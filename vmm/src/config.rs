@@ -677,6 +677,7 @@ impl FromStr for HotplugMethod {
     }
 }
 
+#[derive(Debug)]
 pub enum ParseCoreSchedulingError {
     InvalidValue(String),
 }
@@ -688,9 +689,59 @@ impl FromStr for CoreScheduling {
         match s.to_lowercase().as_str() {
             "vm" => Ok(CoreScheduling::Vm),
             "vcpu" => Ok(CoreScheduling::Vcpu),
+            "pid" => Ok(CoreScheduling::Pid),
             "off" => Ok(CoreScheduling::Off),
             _ => Err(ParseCoreSchedulingError::InvalidValue(s.to_owned())),
         }
+    }
+}
+
+/// A destination-local donor identity, deliberately not serializable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreSchedulingPid(libc::pid_t);
+
+#[derive(Debug, thiserror::Error)]
+#[error("Expected a positive decimal PID/TID no greater than 2147483647")]
+pub struct ParseCoreSchedulingPidError;
+
+impl CoreSchedulingPid {
+    pub fn new(pid: libc::pid_t) -> result::Result<Self, ParseCoreSchedulingPidError> {
+        if pid > 0 {
+            Ok(Self(pid))
+        } else {
+            Err(ParseCoreSchedulingPidError)
+        }
+    }
+
+    pub fn get(self) -> libc::pid_t {
+        self.0
+    }
+}
+
+impl FromStr for CoreSchedulingPid {
+    type Err = ParseCoreSchedulingPidError;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ParseCoreSchedulingPidError);
+        }
+        Self::new(s.parse().map_err(|_| ParseCoreSchedulingPidError)?)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("PID core scheduling requires --core-scheduling-pid")]
+pub struct MissingCoreSchedulingPid;
+
+/// Validate runtime options separately from the portable VM configuration.
+pub fn validate_core_scheduling(
+    mode: CoreScheduling,
+    donor: Option<CoreSchedulingPid>,
+) -> result::Result<(), MissingCoreSchedulingPid> {
+    if mode == CoreScheduling::Pid && donor.is_none() {
+        Err(MissingCoreSchedulingPid)
+    } else {
+        Ok(())
     }
 }
 
@@ -7479,5 +7530,105 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         assert!(both.items.as_ref().unwrap().item_list[0].file.is_some());
         assert!(both.items.as_ref().unwrap().item_list[0].string.is_some());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod core_scheduling_tests {
+    use vm_migration::SnapshotData;
+
+    use super::*;
+
+    #[test]
+    fn modes_and_portable_configuration() {
+        for (text, mode, json) in [
+            ("vm", CoreScheduling::Vm, "\"Vm\""),
+            ("vcpu", CoreScheduling::Vcpu, "\"Vcpu\""),
+            ("off", CoreScheduling::Off, "\"Off\""),
+            ("pid", CoreScheduling::Pid, "\"Pid\""),
+        ] {
+            for input in [text.to_owned(), text.to_uppercase()] {
+                assert_eq!(input.parse::<CoreScheduling>().unwrap(), mode);
+            }
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+            assert_eq!(serde_json::from_str::<CoreScheduling>(json).unwrap(), mode);
+        }
+        assert_eq!(
+            "pId".parse::<CoreScheduling>().unwrap(),
+            CoreScheduling::Pid
+        );
+        "unknown".parse::<CoreScheduling>().unwrap_err();
+        assert_eq!(CpusConfig::default().core_scheduling, CoreScheduling::Vm);
+        assert_eq!(
+            CpusConfig::parse("boot=2,core_scheduling=PiD")
+                .unwrap()
+                .core_scheduling,
+            CoreScheduling::Pid
+        );
+        let legacy: CpusConfig = serde_json::from_str(r#"{"boot_vcpus":1,"max_vcpus":1}"#).unwrap();
+        assert_eq!(legacy.core_scheduling, CoreScheduling::Vm);
+
+        let config: VmConfig = serde_json::from_str(
+            r#"{"cpus":{"boot_vcpus":2,"max_vcpus":4,"core_scheduling":"Pid"}}"#,
+        )
+        .unwrap();
+        // VM configuration is the portable configuration embedded in both
+        // snapshots and migration. Only the mode may cross that boundary.
+        let serialized = serde_json::to_string(&config).unwrap();
+        assert!(serialized.contains(r#""core_scheduling":"Pid""#));
+        assert!(!serialized.contains("core_scheduling_pid"));
+        assert!(!serialized.contains("core-scheduling-pid"));
+        let received: VmConfig = serde_json::from_str(&serialized).unwrap();
+        validate_core_scheduling(received.cpus.core_scheduling, None).unwrap_err();
+        validate_core_scheduling(
+            received.cpus.core_scheduling,
+            Some(CoreSchedulingPid::new(1).unwrap()),
+        )
+        .unwrap();
+
+        let snapshot = SnapshotData::new_from_state(&config).unwrap();
+        let restored: VmConfig = snapshot.to_state().unwrap();
+        assert_eq!(restored.cpus.core_scheduling, CoreScheduling::Pid);
+        validate_core_scheduling(restored.cpus.core_scheduling, None).unwrap_err();
+    }
+
+    #[test]
+    fn checked_runtime_donor() {
+        for (input, expected) in [("1", 1), ("0001", 1), ("2147483647", libc::pid_t::MAX)] {
+            assert_eq!(input.parse::<CoreSchedulingPid>().unwrap().get(), expected);
+        }
+        for input in [
+            "",
+            "0",
+            "000",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1.0",
+            "0x1",
+            "a",
+            "١",
+            "2147483648",
+            "4294967295",
+            "999999999999999999999999999",
+        ] {
+            input
+                .parse::<CoreSchedulingPid>()
+                .expect_err("Invalid donor accepted");
+        }
+        CoreSchedulingPid::new(0).unwrap_err();
+        CoreSchedulingPid::new(-1).unwrap_err();
+        for mode in [
+            CoreScheduling::Vm,
+            CoreScheduling::Vcpu,
+            CoreScheduling::Off,
+        ] {
+            validate_core_scheduling(mode, None).unwrap();
+            let donor = CoreSchedulingPid::new(1).unwrap();
+            validate_core_scheduling(mode, Some(donor)).unwrap();
+        }
+        let error = validate_core_scheduling(CoreScheduling::Pid, None).unwrap_err();
+        assert!(error.to_string().contains("--core-scheduling-pid"));
     }
 }

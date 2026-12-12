@@ -49,6 +49,8 @@ mod common_parallel {
 
     use crate::*;
 
+    mod core_scheduling;
+
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn test_jammy_hypervisor_fw() {

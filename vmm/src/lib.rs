@@ -52,7 +52,10 @@ use crate::api::{
     ApiRequest, ApiResponse, BalloonStatsResponse, MigrationMode, RequestHandler, TimeoutStrategy,
     VmInfoResponse, VmReceiveMigrationData, VmSendMigrationData, VmmPingResponse,
 };
-use crate::config::{MemoryRestoreMode, RestoreConfig, VmMemoryZoneUpdateData, add_to_config};
+use crate::config::{
+    CoreSchedulingPid, MemoryRestoreMode, RestoreConfig, VmMemoryZoneUpdateData, add_to_config,
+    validate_core_scheduling,
+};
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::coredump::GuestDebuggable;
 use crate::device_manager::DeviceManager;
@@ -481,6 +484,7 @@ pub fn start_vmm_thread(
     hypervisor: Arc<dyn hypervisor::Hypervisor>,
     no_shutdown: bool,
     landlock_enable: bool,
+    core_scheduling_pid: Option<CoreSchedulingPid>,
 ) -> Result<VmmThreadHandle> {
     #[cfg(feature = "guest_debug")]
     let gdb_hw_breakpoints = hypervisor.get_guest_debug_hw_bps();
@@ -520,6 +524,7 @@ pub fn start_vmm_thread(
                     hypervisor,
                     exit_event,
                     no_shutdown,
+                    core_scheduling_pid,
                 )?;
 
                 vmm.setup_signal_handler(landlock_enable)?;
@@ -721,6 +726,7 @@ pub struct Vmm {
     console_socket_listener: Option<Arc<LockedUnixListener>>,
     no_shutdown: bool,
     check_migration_evt: EventFd,
+    core_scheduling_pid: Option<CoreSchedulingPid>,
 }
 
 /// Time before aborting on the page fault connection.
@@ -894,6 +900,7 @@ impl Vmm {
         hypervisor: Arc<dyn hypervisor::Hypervisor>,
         exit_evt: EventFd,
         no_shutdown: bool,
+        core_scheduling_pid: Option<CoreSchedulingPid>,
     ) -> Result<Self> {
         let mut epoll = EpollContext::new().map_err(Error::Epoll)?;
         let reset_evt = EventFd::new(EFD_NONBLOCK).map_err(Error::EventFdCreate)?;
@@ -955,6 +962,7 @@ impl Vmm {
             console_socket_listener: None,
             no_shutdown,
             check_migration_evt,
+            core_scheduling_pid,
         })
     }
 
@@ -1136,11 +1144,25 @@ impl Vmm {
         // Accept the connection and get the socket
         let mut socket = listener.accept()?;
 
+        Self::run_receive_migration_protocol(&mut socket, |socket, state, req| {
+            self.vm_receive_migration_step(socket, &listener, state, req, receive_data_migration)
+        })
+    }
+
+    /// Drive an accepted connection independently of resource-allocating command handlers.
+    fn run_receive_migration_protocol(
+        socket: &mut SocketStream,
+        mut step: impl FnMut(
+            &mut SocketStream,
+            ReceiveMigrationState,
+            &Request,
+        ) -> result::Result<ReceiveMigrationState, MigratableError>,
+    ) -> result::Result<(), MigratableError> {
         event!("vm", "migration-receive-starting");
         let mut state = ReceiveMigrationState::Established;
 
         while !state.finished() {
-            let req = Request::read_from(&mut socket).inspect_err(|error| {
+            let req = Request::read_from(socket).inspect_err(|error| {
                 if matches!(
                     error,
                     MigratableError::MigrateSocket(io_error)
@@ -1151,30 +1173,28 @@ impl Vmm {
             })?;
             debug!("Command '{:?}' received", req.command());
 
-            // If sender-side migration causes any error propagated here, the
-            // next loop iteration logs a helpful error when reading the next
-            // request (which will fail as the sender closed the socket).
-            let (response, new_state) = match self.vm_receive_migration_step(
-                &mut socket,
-                &listener,
-                state,
-                &req,
-                receive_data_migration,
-            ) {
-                Ok(next_state) => (Response::ok(), next_state),
+            // Command handlers do not send responses. Return their original
+            // error to the receive-migration caller after notifying the sender.
+            state = match step(socket, state, &req) {
+                Ok(next_state) => next_state,
                 Err(err) => {
                     warn!(
                         "Migration aborted as migration command {:?} failed: {}",
                         req.command(),
                         err
                     );
-                    (Response::error(), ReceiveMigrationState::Aborted)
+                    // Report failure to the sender, but retain the initiating
+                    // error and its sources even if the connection has closed.
+                    if let Err(response_error) = Response::error().write_to(socket) {
+                        warn!("Failed to send migration failure response: {response_error}");
+                    }
+                    return Err(err);
                 }
             };
 
-            state = new_state;
+            let response = Response::ok();
             assert_eq!(response.length(), 0);
-            response.write_to(&mut socket)?;
+            response.write_to(socket)?;
 
             // Connection and handshake established
             if matches!(state, ReceiveMigrationState::Started) {
@@ -1268,6 +1288,17 @@ impl Vmm {
         let vm_migration_config: VmMigrationConfig = serde_json::from_slice(&data)
             .context("Error deserialising config")
             .map_err(MigratableError::MigrateReceive)?;
+
+        validate_core_scheduling(
+            vm_migration_config
+                .vm_config
+                .lock()
+                .unwrap()
+                .cpus
+                .core_scheduling,
+            self.core_scheduling_pid,
+        )
+        .map_err(|e| MigratableError::MigrateReceive(e.into()))?;
 
         let mode = vm_migration_config.memory_mode();
 
@@ -1428,6 +1459,7 @@ impl Vmm {
 
             let mut vm = Vm::new_from_memory_manager(
                 self.vm_config.clone().unwrap(),
+                self.core_scheduling_pid,
                 mm,
                 hypervisor_vm,
                 exit_evt,
@@ -1448,16 +1480,17 @@ impl Vmm {
                 None,
             )
             .map_err(|e| {
-                MigratableError::MigrateReceive(anyhow!("Error creating VM from snapshot: {e:?}"))
+                MigratableError::MigrateReceive(
+                    e.into_migration_source()
+                        .context("Error creating VM from snapshot"),
+                )
             })?;
 
             // Create VM
             vm.restore().map_err(|e| {
-                // Inner error cannot be wrapped in anyhow::Error => print it
-                MigratableError::MigrateReceive(anyhow!(
-                    "Failed restoring the VM: {}",
-                    flatten_error_chain_to_string(&e)
-                ))
+                MigratableError::MigrateReceive(
+                    e.into_migration_source().context("Failed restoring the VM"),
+                )
             })?;
 
             Ok(vm)
@@ -2069,6 +2102,11 @@ impl Vmm {
         prefault: bool,
         memory_restore_mode: MemoryRestoreMode,
     ) -> result::Result<(), VmError> {
+        validate_core_scheduling(
+            vm_config.lock().unwrap().cpus.core_scheduling,
+            self.core_scheduling_pid,
+        )
+        .map_err(VmError::CoreSchedulingConfig)?;
         match &self.vm {
             VmOwnership::Owned(_) => Err(VmError::VmAlreadyCreated),
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
@@ -2105,6 +2143,7 @@ impl Vmm {
 
                 let mut vm = Vm::new(
                     vm_config,
+                    self.core_scheduling_pid,
                     exit_evt,
                     reset_evt,
                     guest_exit_evt,
@@ -2470,6 +2509,8 @@ fn update_memory_zones(
 
 impl RequestHandler for Vmm {
     fn vm_create(&mut self, config: Box<VmConfig>) -> result::Result<(), VmError> {
+        validate_core_scheduling(config.cpus.core_scheduling, self.core_scheduling_pid)
+            .map_err(VmError::CoreSchedulingConfig)?;
         match &self.vm {
             VmOwnership::Migration { .. } => return Err(VmError::VmMigrating),
             VmOwnership::Owned(_) | VmOwnership::None => {}
@@ -2540,6 +2581,7 @@ impl RequestHandler for Vmm {
                     if let Some(ref vm_config) = self.vm_config {
                         let mut vm = Vm::new(
                             Arc::clone(vm_config),
+                            self.core_scheduling_pid,
                             exit_evt,
                             reset_evt,
                             guest_exit_evt,
@@ -2629,6 +2671,11 @@ impl RequestHandler for Vmm {
                 let vm_config = Arc::new(Mutex::new(
                     recv_vm_config(source_url).map_err(VmError::Restore)?,
                 ));
+                validate_core_scheduling(
+                    vm_config.lock().unwrap().cpus.core_scheduling,
+                    self.core_scheduling_pid,
+                )
+                .map_err(VmError::CoreSchedulingConfig)?;
                 restore_cfg
                     .validate(&vm_config.lock().unwrap().clone())
                     .map_err(VmError::ConfigValidation)?;
@@ -2776,6 +2823,7 @@ impl RequestHandler for Vmm {
         // Then we create the new VM
         let mut vm = Vm::new(
             config,
+            self.core_scheduling_pid,
             exit_evt,
             reset_evt,
             guest_exit_evt,
@@ -3559,12 +3607,16 @@ mod util {
 }
 #[cfg(test)]
 mod tests {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
 
     use arch::CpuProfile;
+    use serde_json::json;
 
     use super::*;
     use crate::config::RestoredVfioConfig;
+    use crate::cpu::{Error as CpuError, PidCoreSchedulingError};
     #[cfg(target_arch = "x86_64")]
     use crate::vm_config::DebugConsoleConfig;
     use crate::vm_config::{
@@ -3572,6 +3624,177 @@ mod tests {
         CpusConfig, DeviceConfig, HotplugMethod, MemoryConfig, MemoryZoneConfig, PayloadConfig,
         PciDeviceCommonConfig, PlatformConfig, RngConfig, SerialConfig,
     };
+
+    #[test]
+    fn pid_migration_configuration_requires_a_destination_local_donor() {
+        let vm_config = serde_json::from_value(json!({
+            "cpus": {
+                "boot_vcpus": 2,
+                "max_vcpus": 4,
+                "core_scheduling": "Pid"
+            }
+        }))
+        .unwrap();
+        // Empty memory metadata suffices to exercise the actual wire format
+        // without allocating guest memory or accessing a hypervisor.
+        let memory_manager_data = serde_json::from_value(json!({
+            "memory_ranges": { "data": [] },
+            "guest_ram_mappings": [],
+            "start_of_device_area": 0,
+            "boot_ram": 0,
+            "current_ram": 0,
+            "arch_mem_regions": [],
+            "hotplug_slots": [],
+            "next_memory_slot": 0,
+            "selected_slot": 0,
+            "next_hotplug_slot": 0
+        }))
+        .unwrap();
+        let config = VmMigrationConfig {
+            vm_config: Arc::new(Mutex::new(vm_config)),
+            #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+            common_cpuid: Vec::new(),
+            memory_manager_data,
+            memory_mode: MigrationMode::default(),
+        };
+        let serialized = serde_json::to_string(&config).unwrap();
+        assert!(serialized.contains(r#""core_scheduling":"Pid""#));
+        assert!(!serialized.contains("core_scheduling_pid"));
+        assert!(!serialized.contains("core-scheduling-pid"));
+        assert!(!serialized.contains("cookie"));
+        let received: VmMigrationConfig = serde_json::from_str(&serialized).unwrap();
+        let mode = received.vm_config.lock().unwrap().cpus.core_scheduling;
+        assert_eq!(mode, CoreScheduling::Pid);
+        validate_core_scheduling(mode, None).unwrap_err();
+        validate_core_scheduling(mode, Some(CoreSchedulingPid::new(1).unwrap())).unwrap();
+    }
+
+    fn migration_test_sockets() -> (UnixStream, SocketStream) {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        for socket in [&sender, &receiver] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        (sender, SocketStream::Unix(receiver))
+    }
+
+    fn receive_failed_migration_command(
+        command: Command,
+        error: MigratableError,
+    ) -> MigratableError {
+        let (mut sender, mut receiver) = migration_test_sockets();
+        Request::start().write_to(&mut sender).unwrap();
+        Request::new(command, 0).write_to(&mut sender).unwrap();
+
+        // Inject only command handling, not the protocol loop or responses,
+        // so no hypervisor, guest memory or kernel scheduling support is needed.
+        let mut error = Some(error);
+        let result =
+            Vmm::run_receive_migration_protocol(&mut receiver, |_, state, req| match state {
+                ReceiveMigrationState::Established => {
+                    req.sender_protocol_version()?;
+                    Ok(ReceiveMigrationState::Started)
+                }
+                ReceiveMigrationState::Started => {
+                    assert_eq!(req.command(), command);
+                    Err(error.take().unwrap())
+                }
+                _ => panic!("Unexpected migration state"),
+            });
+
+        assert!(error.is_none(), "Command handler was not invoked");
+        for status in [Status::Ok, Status::Error] {
+            let response = Response::read_from(&mut sender).unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.length(), 0);
+        }
+        result.unwrap_err()
+    }
+
+    #[test]
+    fn receive_migration_protocol_preserves_missing_donor_diagnostic() {
+        let source = validate_core_scheduling(CoreScheduling::Pid, None).unwrap_err();
+        let error = receive_failed_migration_command(
+            Command::Config,
+            MigratableError::MigrateReceive(source.into()),
+        );
+        assert!(matches!(&error, MigratableError::MigrateReceive(_)));
+        assert!(flatten_error_chain_to_string(&error).contains("--core-scheduling-pid"));
+        assert!(
+            anyhow::Error::new(error)
+                .chain()
+                .any(|source| source.is::<config::MissingCoreSchedulingPid>())
+        );
+    }
+
+    #[test]
+    fn receive_migration_protocol_preserves_scheduling_sources() {
+        for (source, code, operation) in [
+            (
+                PidCoreSchedulingError::Share {
+                    donor: 123,
+                    source: io::Error::from_raw_os_error(libc::ESRCH),
+                },
+                libc::ESRCH,
+                "adopt",
+            ),
+            (
+                PidCoreSchedulingError::Read {
+                    donor: 123,
+                    source: io::Error::from_raw_os_error(libc::EIO),
+                },
+                libc::EIO,
+                "read adopted",
+            ),
+        ] {
+            let error = CpuError::StartRestoreVcpu(Box::new(CpuError::Initialization {
+                vcpu_id: 7,
+                source: Box::new(CpuError::PidCoreScheduling(source)),
+            }));
+            let error = VmError::CpuManager(error);
+            let error = receive_failed_migration_command(
+                Command::State,
+                MigratableError::MigrateReceive(
+                    error
+                        .into_migration_source()
+                        .context("Failed restoring the VM"),
+                ),
+            );
+            let chain = flatten_error_chain_to_string(&error);
+            assert!(chain.contains("Failed restoring the VM"));
+            assert!(chain.contains("after restore"));
+            assert!(chain.contains("vCPU 7"));
+            assert!(chain.contains("PID/TID 123"));
+            assert!(chain.contains(operation));
+            let error = anyhow::Error::new(error);
+            let source = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<io::Error>())
+                .unwrap();
+            assert_eq!(source.raw_os_error(), Some(code));
+        }
+    }
+
+    #[test]
+    fn receive_migration_protocol_keeps_step_error_if_failure_response_fails() {
+        let (mut sender, mut receiver) = migration_test_sockets();
+        Request::config(0).write_to(&mut sender).unwrap();
+        sender.shutdown(Shutdown::Read).unwrap();
+
+        let error = Vmm::run_receive_migration_protocol(&mut receiver, |_, _, req| {
+            assert_eq!(req.command(), Command::Config);
+            let source = validate_core_scheduling(CoreScheduling::Pid, None).unwrap_err();
+            Err(MigratableError::MigrateReceive(source.into()))
+        })
+        .unwrap_err();
+
+        assert!(matches!(&error, MigratableError::MigrateReceive(_)));
+        assert!(flatten_error_chain_to_string(&error).contains("--core-scheduling-pid"));
+    }
 
     fn create_dummy_vmm() -> Vmm {
         Vmm::new(
@@ -3585,6 +3808,7 @@ mod tests {
             hypervisor::new().unwrap(),
             EventFd::new(EFD_NONBLOCK).unwrap(),
             false,
+            None,
         )
         .unwrap()
     }
