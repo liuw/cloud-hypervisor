@@ -12,8 +12,8 @@ use super::*;
 const PR_SCHED_CORE: libc::c_int = 62;
 
 fn cookie(tid: libc::pid_t) -> io::Result<u64> {
-    let tid = libc::c_ulong::try_from(tid)
-        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let tid =
+        libc::c_ulong::try_from(tid).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     let mut cookie = 0u64;
     // SAFETY: GET, thread scope, a checked PID/TID and valid output storage.
     let ret = unsafe {
@@ -77,7 +77,10 @@ impl Donor {
             Err(error) => {
                 handle.join().unwrap();
                 assert!(
-                    matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENODEV)),
+                    matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::ENODEV)
+                    ),
                     "Unexpected capability failure: {error}"
                 );
                 eprintln!("Core scheduling unavailable; positive guest adoption not exercised");
@@ -261,7 +264,11 @@ fn test_pid_core_scheduling_sharing_and_hotplug() {
     assert_group(&vm1, 3, donor.cookie);
     let expected = donor.cookie;
     drop(donor);
-    assert!(!request(&socket2, "resize", Some("--cpus=3")).status.success());
+    assert!(
+        !request(&socket2, "resize", Some("--cpus=3"))
+            .status
+            .success()
+    );
     assert_group(&vm2, 2, expected);
     assert_group(&vm1, 3, expected);
     guest2.wait_for_ssh(Duration::from_secs(20)).unwrap();
@@ -355,7 +362,14 @@ fn test_pid_core_scheduling_destination_local_options() {
             .spawn()
             .unwrap(),
     ));
-    wait_api(&restore_socket);
+    // Ping only confirms API availability, which precedes the CLI restore.
+    // A Paused VM is published only after restored vCPUs have initialized.
+    assert!(wait_until(Duration::from_secs(30), || {
+        let info = request(&restore_socket, "info", None);
+        info.status.success()
+            && serde_json::from_slice::<serde_json::Value>(&info.stdout)
+                .is_ok_and(|info| info["state"] == "Paused")
+    }));
     assert_group(&restored, 2, destination_donor.cookie);
     success(&restore_socket, "resume", None);
     guest.wait_for_ssh(Duration::from_secs(30)).unwrap();
@@ -386,7 +400,10 @@ fn test_pid_core_scheduling_destination_local_options() {
         let sent = request(
             &restore_socket,
             "send-migration",
-            Some(&format!("destination_url=unix:{}", migration_socket.display())),
+            Some(&format!(
+                "destination_url=unix:{}",
+                migration_socket.display()
+            )),
         );
         let received = receive.output();
         if donor.is_none() {

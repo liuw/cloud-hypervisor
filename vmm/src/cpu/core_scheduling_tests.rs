@@ -195,7 +195,10 @@ fn kernel_thread_scope_adoption() {
     let first = match KernelDonor::new() {
         Ok(donor) => donor,
         Err(error)
-            if matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENODEV)) =>
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::ENODEV)
+            ) =>
         {
             eprintln!("Core scheduling unavailable: positive kernel adoption not exercised");
             let error = thread::spawn(|| {

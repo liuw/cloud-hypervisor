@@ -7553,7 +7553,10 @@ mod core_scheduling_tests {
             assert_eq!(serde_json::to_string(&mode).unwrap(), json);
             assert_eq!(serde_json::from_str::<CoreScheduling>(json).unwrap(), mode);
         }
-        assert_eq!("pId".parse::<CoreScheduling>().unwrap(), CoreScheduling::Pid);
+        assert_eq!(
+            "pId".parse::<CoreScheduling>().unwrap(),
+            CoreScheduling::Pid
+        );
         "unknown".parse::<CoreScheduling>().unwrap_err();
         assert_eq!(CpusConfig::default().core_scheduling, CoreScheduling::Vm);
         assert_eq!(
@@ -7616,7 +7619,11 @@ mod core_scheduling_tests {
         }
         CoreSchedulingPid::new(0).unwrap_err();
         CoreSchedulingPid::new(-1).unwrap_err();
-        for mode in [CoreScheduling::Vm, CoreScheduling::Vcpu, CoreScheduling::Off] {
+        for mode in [
+            CoreScheduling::Vm,
+            CoreScheduling::Vcpu,
+            CoreScheduling::Off,
+        ] {
             validate_core_scheduling(mode, None).unwrap();
             let donor = CoreSchedulingPid::new(1).unwrap();
             validate_core_scheduling(mode, Some(donor)).unwrap();

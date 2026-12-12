@@ -27,7 +27,6 @@ use vmm_sys_util::tempfile::TempFile;
 use wait_timeout::ChildExt;
 
 mod common;
-mod core_scheduling;
 use common::tests_wrappers::*;
 use common::utils::*;
 
@@ -49,6 +48,8 @@ mod common_parallel {
     use vmm::api::{BalloonStatsResponse, TimeoutStrategy};
 
     use crate::*;
+
+    mod core_scheduling;
 
     #[test]
     #[cfg(target_arch = "x86_64")]

@@ -109,7 +109,8 @@ struct Initializing<'a> {
 impl Drop for Initializing<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.startup.fail(Error::InitializationAbandoned(self.vcpu_id));
+            self.startup
+                .fail(Error::InitializationAbandoned(self.vcpu_id));
         }
     }
 }
@@ -213,9 +214,8 @@ impl Drop for Activation {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::{self, Receiver};
-    use std::thread;
     use std::time::Duration;
-    use std::{io, panic};
+    use std::{io, panic, thread};
 
     use vmm_sys_util::errno;
 
@@ -262,7 +262,9 @@ mod tests {
     }
 
     fn no_guest(guest: &Receiver<()>) {
-        guest.try_recv().expect_err("Failed batch executed guest code");
+        guest
+            .try_recv()
+            .expect_err("Failed batch executed guest code");
     }
 
     #[test]
@@ -335,9 +337,9 @@ mod tests {
                                 if startup.initialize(id, || {
                                     if id == 1 {
                                         return match failure {
-                                            0 => Err(Error::Affinity(io::Error::from_raw_os_error(
-                                                libc::EPERM,
-                                            ))),
+                                            0 => Err(Error::Affinity(
+                                                io::Error::from_raw_os_error(libc::EPERM),
+                                            )),
                                             1 => Err(Error::PidCoreScheduling(
                                                 PidCoreSchedulingError::Share {
                                                     donor: 123,

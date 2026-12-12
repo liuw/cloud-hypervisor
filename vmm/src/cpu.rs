@@ -368,8 +368,8 @@ fn legacy_share_result(result: io::Result<()>) -> Result<()> {
 }
 
 fn core_scheduling_share_from_raw(tid: libc::pid_t) -> io::Result<()> {
-    let tid = libc::c_ulong::try_from(tid)
-        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let tid =
+        libc::c_ulong::try_from(tid).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     // SAFETY: SHARE_FROM copies from the supplied positive PID/TID into only
     // the calling thread. Constants specify thread scope and no output buffer.
     // Variadic numeric arguments have unsigned-long width. The syscall
@@ -1401,7 +1401,10 @@ impl CpuManager {
     ) -> Result<thread::JoinHandle<()>> {
         let reset_evt = self.reset_evt.try_clone().map_err(Error::EventFdClone)?;
         let exit_evt = self.exit_evt.try_clone().map_err(Error::EventFdClone)?;
-        let guest_exit_evt = self.guest_exit_evt.try_clone().map_err(Error::EventFdClone)?;
+        let guest_exit_evt = self
+            .guest_exit_evt
+            .try_clone()
+            .map_err(Error::EventFdClone)?;
 
         #[cfg(feature = "kvm")]
         let hypervisor_type = self.hypervisor.hypervisor_type();
