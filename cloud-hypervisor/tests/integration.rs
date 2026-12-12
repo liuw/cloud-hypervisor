@@ -27,6 +27,7 @@ use vmm_sys_util::tempfile::TempFile;
 use wait_timeout::ChildExt;
 
 mod common;
+mod core_scheduling;
 use common::tests_wrappers::*;
 use common::utils::*;
 

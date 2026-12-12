@@ -87,7 +87,10 @@ use vm_migration::{
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
-use crate::config::{MemoryRestoreMode, ValidationError, add_to_config};
+use crate::config::{
+    CoreSchedulingPid, MemoryRestoreMode, MissingCoreSchedulingPid, ValidationError, add_to_config,
+    validate_core_scheduling,
+};
 use crate::console_devices::{ConsoleDeviceError, ConsoleInfo};
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use crate::coredump::{
@@ -124,6 +127,9 @@ use crate::{
 /// Errors associated with VM management
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("Invalid core scheduling configuration")]
+    CoreSchedulingConfig(#[source] MissingCoreSchedulingPid),
+
     #[error("Cannot open kernel file")]
     KernelFile(#[source] io::Error),
 
@@ -577,6 +583,7 @@ impl Vm {
     #[expect(clippy::too_many_arguments)]
     pub fn new_from_memory_manager(
         config: Arc<Mutex<VmConfig>>,
+        core_scheduling_pid: Option<CoreSchedulingPid>,
         memory_manager: Arc<Mutex<MemoryManager>>,
         vm: Arc<dyn hypervisor::Vm>,
         exit_evt: EventFd,
@@ -594,6 +601,11 @@ impl Vm {
         #[cfg(feature = "igvm")] igvm_file: Option<IgvmFile>,
     ) -> Result<Self> {
         trace_scoped!("Vm::new_from_memory_manager");
+        validate_core_scheduling(
+            config.lock().unwrap().cpus.core_scheduling,
+            core_scheduling_pid,
+        )
+        .map_err(Error::CoreSchedulingConfig)?;
 
         let boot_id_list = config
             .lock()
@@ -626,6 +638,7 @@ impl Vm {
         // Create CPU manager
         let cpu_manager = Self::create_cpu_manager(
             &config,
+            core_scheduling_pid,
             Arc::clone(&vm),
             exit_evt.try_clone().map_err(Error::EventFdClone)?,
             guest_exit_evt.try_clone().map_err(Error::EventFdClone)?,
@@ -769,6 +782,7 @@ impl Vm {
     #[expect(clippy::too_many_arguments)]
     fn create_cpu_manager(
         config: &Arc<Mutex<VmConfig>>,
+        core_scheduling_pid: Option<CoreSchedulingPid>,
         vm: Arc<dyn hypervisor::Vm>,
         exit_evt: EventFd,
         guest_exit_evt: EventFd,
@@ -795,6 +809,7 @@ impl Vm {
         let cpus_config = config.lock().unwrap().cpus.clone();
         let cpu_manager = cpu::CpuManager::new(
             &cpus_config,
+            core_scheduling_pid,
             vm,
             exit_evt,
             guest_exit_evt,
@@ -1334,6 +1349,7 @@ impl Vm {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         vm_config: Arc<Mutex<VmConfig>>,
+        core_scheduling_pid: Option<CoreSchedulingPid>,
         exit_evt: EventFd,
         reset_evt: EventFd,
         guest_exit_evt: EventFd,
@@ -1350,6 +1366,11 @@ impl Vm {
         memory_restore_mode: Option<MemoryRestoreMode>,
     ) -> Result<Self> {
         trace_scoped!("Vm::new");
+        validate_core_scheduling(
+            vm_config.lock().unwrap().cpus.core_scheduling,
+            core_scheduling_pid,
+        )
+        .map_err(Error::CoreSchedulingConfig)?;
 
         #[cfg(not(target_arch = "riscv64"))]
         let timestamp = Instant::now();
@@ -1433,6 +1454,7 @@ impl Vm {
 
         Vm::new_from_memory_manager(
             vm_config,
+            core_scheduling_pid,
             memory_manager,
             vm,
             exit_evt,
@@ -3264,6 +3286,18 @@ impl Vm {
 
     pub fn device_manager(&self) -> &Arc<Mutex<DeviceManager>> {
         &self.device_manager
+    }
+}
+
+impl Error {
+    /// Scheduling errors are independently Send + Sync even though several
+    /// unrelated legacy VM/CPU errors contain non-Sync panic payloads.
+    pub(crate) fn into_migration_source(self) -> anyhow::Error {
+        match self {
+            Self::CpuManager(source) => source.into_migration_source().context("CPU manager error"),
+            Self::CoreSchedulingConfig(source) => anyhow::Error::new(source),
+            other => anyhow!("{}", crate::flatten_error_chain_to_string(&other)),
+        }
     }
 }
 
