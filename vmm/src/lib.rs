@@ -1144,11 +1144,25 @@ impl Vmm {
         // Accept the connection and get the socket
         let mut socket = listener.accept()?;
 
+        Self::run_receive_migration_protocol(&mut socket, |socket, state, req| {
+            self.vm_receive_migration_step(socket, &listener, state, req, receive_data_migration)
+        })
+    }
+
+    /// Drive an accepted connection independently of resource-allocating command handlers.
+    fn run_receive_migration_protocol(
+        socket: &mut SocketStream,
+        mut step: impl FnMut(
+            &mut SocketStream,
+            ReceiveMigrationState,
+            &Request,
+        ) -> result::Result<ReceiveMigrationState, MigratableError>,
+    ) -> result::Result<(), MigratableError> {
         event!("vm", "migration-receive-starting");
         let mut state = ReceiveMigrationState::Established;
 
         while !state.finished() {
-            let req = Request::read_from(&mut socket).inspect_err(|error| {
+            let req = Request::read_from(socket).inspect_err(|error| {
                 if matches!(
                     error,
                     MigratableError::MigrateSocket(io_error)
@@ -1159,30 +1173,28 @@ impl Vmm {
             })?;
             debug!("Command '{:?}' received", req.command());
 
-            // If sender-side migration causes any error propagated here, the
-            // next loop iteration logs a helpful error when reading the next
-            // request (which will fail as the sender closed the socket).
-            let (response, new_state) = match self.vm_receive_migration_step(
-                &mut socket,
-                &listener,
-                state,
-                &req,
-                receive_data_migration,
-            ) {
-                Ok(next_state) => (Response::ok(), next_state),
+            // Command handlers do not send responses. Return their original
+            // error to the receive-migration caller after notifying the sender.
+            state = match step(socket, state, &req) {
+                Ok(next_state) => next_state,
                 Err(err) => {
                     warn!(
                         "Migration aborted as migration command {:?} failed: {}",
                         req.command(),
                         err
                     );
-                    (Response::error(), ReceiveMigrationState::Aborted)
+                    // Report failure to the sender, but retain the initiating
+                    // error and its sources even if the connection has closed.
+                    if let Err(response_error) = Response::error().write_to(socket) {
+                        warn!("Failed to send migration failure response: {response_error}");
+                    }
+                    return Err(err);
                 }
             };
 
-            state = new_state;
+            let response = Response::ok();
             assert_eq!(response.length(), 0);
-            response.write_to(&mut socket)?;
+            response.write_to(socket)?;
 
             // Connection and handshake established
             if matches!(state, ReceiveMigrationState::Started) {
@@ -3595,6 +3607,8 @@ mod util {
 }
 #[cfg(test)]
 mod tests {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
 
     use arch::CpuProfile;
@@ -3602,6 +3616,7 @@ mod tests {
 
     use super::*;
     use crate::config::RestoredVfioConfig;
+    use crate::cpu::{Error as CpuError, PidCoreSchedulingError};
     #[cfg(target_arch = "x86_64")]
     use crate::vm_config::DebugConsoleConfig;
     use crate::vm_config::{
@@ -3652,6 +3667,133 @@ mod tests {
         assert_eq!(mode, CoreScheduling::Pid);
         validate_core_scheduling(mode, None).unwrap_err();
         validate_core_scheduling(mode, Some(CoreSchedulingPid::new(1).unwrap())).unwrap();
+    }
+
+    fn migration_test_sockets() -> (UnixStream, SocketStream) {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        for socket in [&sender, &receiver] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        (sender, SocketStream::Unix(receiver))
+    }
+
+    fn receive_failed_migration_command(
+        command: Command,
+        error: MigratableError,
+    ) -> MigratableError {
+        let (mut sender, mut receiver) = migration_test_sockets();
+        Request::start().write_to(&mut sender).unwrap();
+        Request::new(command, 0).write_to(&mut sender).unwrap();
+
+        // Inject only command handling, not the protocol loop or responses,
+        // so no hypervisor, guest memory or kernel scheduling support is needed.
+        let mut error = Some(error);
+        let result =
+            Vmm::run_receive_migration_protocol(&mut receiver, |_, state, req| match state {
+                ReceiveMigrationState::Established => {
+                    req.sender_protocol_version()?;
+                    Ok(ReceiveMigrationState::Started)
+                }
+                ReceiveMigrationState::Started => {
+                    assert_eq!(req.command(), command);
+                    Err(error.take().unwrap())
+                }
+                _ => panic!("Unexpected migration state"),
+            });
+
+        assert!(error.is_none(), "Command handler was not invoked");
+        for status in [Status::Ok, Status::Error] {
+            let response = Response::read_from(&mut sender).unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.length(), 0);
+        }
+        result.unwrap_err()
+    }
+
+    #[test]
+    fn receive_migration_protocol_preserves_missing_donor_diagnostic() {
+        let source = validate_core_scheduling(CoreScheduling::Pid, None).unwrap_err();
+        let error = receive_failed_migration_command(
+            Command::Config,
+            MigratableError::MigrateReceive(source.into()),
+        );
+        assert!(matches!(&error, MigratableError::MigrateReceive(_)));
+        assert!(flatten_error_chain_to_string(&error).contains("--core-scheduling-pid"));
+        assert!(
+            anyhow::Error::new(error)
+                .chain()
+                .any(|source| source.is::<config::MissingCoreSchedulingPid>())
+        );
+    }
+
+    #[test]
+    fn receive_migration_protocol_preserves_scheduling_sources() {
+        for (source, code, operation) in [
+            (
+                PidCoreSchedulingError::Share {
+                    donor: 123,
+                    source: io::Error::from_raw_os_error(libc::ESRCH),
+                },
+                libc::ESRCH,
+                "adopt",
+            ),
+            (
+                PidCoreSchedulingError::Read {
+                    donor: 123,
+                    source: io::Error::from_raw_os_error(libc::EIO),
+                },
+                libc::EIO,
+                "read adopted",
+            ),
+        ] {
+            let error = CpuError::StartRestoreVcpu(Box::new(CpuError::Initialization {
+                vcpu_id: 7,
+                source: Box::new(CpuError::PidCoreScheduling(source)),
+            }));
+            let error = VmError::CpuManager(error);
+            let error = receive_failed_migration_command(
+                Command::State,
+                MigratableError::MigrateReceive(
+                    error
+                        .into_migration_source()
+                        .context("Failed restoring the VM"),
+                ),
+            );
+            let chain = flatten_error_chain_to_string(&error);
+            assert!(chain.contains("Failed restoring the VM"));
+            assert!(chain.contains("after restore"));
+            assert!(chain.contains("vCPU 7"));
+            assert!(chain.contains("PID/TID 123"));
+            assert!(chain.contains(operation));
+            let error = anyhow::Error::new(error);
+            let source = error
+                .chain()
+                .find_map(|source| source.downcast_ref::<io::Error>())
+                .unwrap();
+            assert_eq!(source.raw_os_error(), Some(code));
+        }
+    }
+
+    #[test]
+    fn receive_migration_protocol_keeps_step_error_if_failure_response_fails() {
+        let (mut sender, mut receiver) = migration_test_sockets();
+        Request::config(0).write_to(&mut sender).unwrap();
+        sender.shutdown(Shutdown::Read).unwrap();
+
+        let error = Vmm::run_receive_migration_protocol(&mut receiver, |_, _, req| {
+            assert_eq!(req.command(), Command::Config);
+            let source = validate_core_scheduling(CoreScheduling::Pid, None).unwrap_err();
+            Err(MigratableError::MigrateReceive(source.into()))
+        })
+        .unwrap_err();
+
+        assert!(matches!(&error, MigratableError::MigrateReceive(_)));
+        assert!(flatten_error_chain_to_string(&error).contains("--core-scheduling-pid"));
     }
 
     fn create_dummy_vmm() -> Vmm {
